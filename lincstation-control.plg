@@ -16,30 +16,26 @@
 - Initial release: Native Unraid WebGUI wrapper for LincStation N1/N2 LED and RGB strip controller (port 50000).
 </CHANGES>
 
-<!--
-Create plugin directories and install backend PHP proxy + Unraid .page UI
--->
 <FILE Run="/bin/bash">
 <INLINE>
 mkdir -p &emhttp;
 mkdir -p /boot/config/plugins/&name;
 
-# 1. Write the local API proxy (forwards requests to 127.0.0.1:50000)
 cat &lt;&lt; 'EOF' &gt; &emhttp;/api.php
 &lt;?php
 header('Content-Type: application/json');
 
 $baseUrl = 'http://127.0.0.1:50000';
-$action = $_REQUEST['action'] ?? '';
+$action =$_REQUEST['action'] ?? '';
 
-function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart = false) {
+function forwardRequest($url,$method = 'GET', $postFields = null,$isMultipart = false) {
     $ch = curl_init($url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_TIMEOUT, 3);
     if ($method === 'POST') {
         curl_setopt($ch, CURLOPT_POST, true);
         if ($isMultipart) {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $postFields);
+            curl_setopt($ch, CURLOPT_POSTFIELDS,$postFields);
         } else {
             curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($postFields));
             curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/x-www-form-urlencoded']);
@@ -52,10 +48,10 @@ function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart 
 
     if ($response === false) {
         http_response_code(502);
-        return json_encode(['error' => 'LED daemon unreachable on port 50000', 'detail' => $err]);
+        return json_encode(['error' =&gt; 'LED daemon unreachable on port 50000', 'detail' =&gt; $err]);
     }
     http_response_code($httpCode ?: 200);
-    return $response ?: json_encode(['status' => 'ok']);
+    return $response ?: json_encode(['status' =&gt; 'ok']);
 }
 
 switch ($action) {
@@ -66,8 +62,7 @@ switch ($action) {
     case 'set_rgb':
         $fields = [
             'mode'   =&gt; $_POST['mode'] ?? 'off',
-            'light'  =&gt; $_POST['light'] ?? '128',
-            'color0' =&gt; ltrim($_POST['color0'] ?? '0000ff', '#'),
+            'light'  =&gt; $_POST['light'] ?? '128', 'color0' =&gt; ltrim($_POST['color0'] ?? '0000ff', '#'),
             'color1' =&gt; ltrim($_POST['color1'] ?? '00ff00', '#')
         ];
         echo forwardRequest("$baseUrl/rgb/mode", 'POST', $fields, true);
@@ -101,7 +96,6 @@ switch ($action) {
 }
 EOF
 
-# 2. Write the Unraid Settings .page file
 cat &lt;&lt; 'EOF' &gt; &emhttp;/LincStationControl.page
 Menu="Utilities"
 Title="LincStation Control"
@@ -142,7 +136,6 @@ $daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
 &lt;/div&gt;
 
 &lt;div class="ls-grid"&gt;
-  &lt;!-- RGB Light Strip Card --&gt;
   &lt;div class="ls-card"&gt;
     &lt;h3&gt;Front RGB Light Strip&lt;/h3&gt;
     &lt;div class="ls-row"&gt;
@@ -156,7 +149,7 @@ $daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
     &lt;/div&gt;
 
     &lt;div class="ls-row"&gt;
-      &lt;label for="ls_light"&gt;Brightness (1–255)&lt;/label&gt;
+      &lt;label for="ls_light"&gt;Brightness (1-255)&lt;/label&gt;
       &lt;div style="display:flex; align-items:center; gap:8px;"&gt;
         &lt;input type="range" id="ls_light" min="1" max="255" value="128" oninput="document.getElementById('ls_light_val').textContent=this.value"&gt;
         &lt;span id="ls_light_val" style="min-width:30px; font-family:monospace;"&gt;128&lt;/span&gt;
@@ -179,7 +172,6 @@ $daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
     &lt;/div&gt;
   &lt;/div&gt;
 
-  &lt;!-- Individual Indicator LEDs Card --&gt;
   &lt;div class="ls-card"&gt;
     &lt;h3&gt;System &amp;amp; Drive Indicator LEDs&lt;/h3&gt;
     &lt;table class="ls-table"&gt;
@@ -226,83 +218,4 @@ function renderLedTable() {
 
 async function loadRgbState() {
   try {
-    const res = await fetch(`${apiEndpoint}?action=get_rgb`);
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.Mode) document.getElementById('ls_mode').value = data.Mode;
-    if (data.Light) {
-      document.getElementById('ls_light').value = data.Light;
-      document.getElementById('ls_light_val').textContent = data.Light;
-    }
-    if (data.Color0) document.getElementById('ls_color0').value = '#' + data.Color0.replace(/^#/, '');
-    if (data.Color1) document.getElementById('ls_color1').value = '#' + data.Color1.replace(/^#/, '');
-  } catch (e) {
-    console.error('Failed to load RGB state:', e);
-  }
-}
-
-async function applyRgbSettings() {
-  const msg = document.getElementById('ls_rgb_msg');
-  msg.textContent = 'Applying...';
-  const body = new URLSearchParams({
-    action: 'set_rgb',
-    csrf_token: '<?=$var['csrf_token']?>',
-    mode: document.getElementById('ls_mode').value,
-    light: document.getElementById('ls_light').value,
-    color0: document.getElementById('ls_color0').value,
-    color1: document.getElementById('ls_color1').value
-  });
-
-  try {
-    const res = await fetch(apiEndpoint, { method: 'POST', body });
-    msg.textContent = res.ok ? 'Saved.' : 'Error applying settings.';
-  } catch (e) {
-    msg.textContent = 'Request failed.';
-  }
-}
-
-async function setLedOpt(targetLed, state) {
-  const msg = document.getElementById('ls_opt_msg');
-  msg.textContent = `Setting ${targetLed} → ${state}...`;
-  const body = new URLSearchParams({
-    action: 'led_opt',
-    csrf_token: '<?=$var['csrf_token']?>',
-    targetLed,
-    state
-  });
-
-  try {
-    const res = await fetch(apiEndpoint, { method: 'POST', body });
-    msg.textContent = res.ok ? `Updated ${targetLed} to ${state}.` : `Failed updating ${targetLed}.`;
-  } catch (e) {
-    msg.textContent = 'Request failed.';
-  }
-}
-
-renderLedTable();
-loadRgbState();
-&lt;/script&gt;
-EOF
-
-chmod 644 &emhttp;/api.php &emhttp;/LincStationControl.page
-echo ""
-echo "----------------------------------------------------"
-echo " &name; has been installed."
-echo " Access it under Settings -> Utilities -> LincStation Control"
-echo "----------------------------------------------------"
-echo ""
-</INLINE>
-</FILE>
-
-<!--
-Cleanup script when plugin is uninstalled
--->
-<FILE Run="/bin/bash" Method="remove">
-<INLINE>
-rm -rf &emhttp;
-rm -rf /boot/config/plugins/&name;
-echo "&name; has been removed."
-</INLINE>
-</FILE>
-
-</PLUGIN>
+    const res = await fetch
