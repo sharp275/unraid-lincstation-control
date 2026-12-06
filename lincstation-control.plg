@@ -1,0 +1,308 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "lincstation-control">
+<!ENTITY author    "sharp275">
+<!ENTITY version   "2026.12.05">
+<!ENTITY launch    "Settings/LincStationControl">
+<!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
+<!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
+<!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
+]>
+
+<PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
+
+<CHANGES>
+###2026.12.05
+- Initial release: Native Unraid WebGUI wrapper for LincStation N1/N2 LED and RGB strip controller (port 50000).
+</CHANGES>
+
+<!--
+Create plugin directories and install backend PHP proxy + Unraid .page UI
+-->
+<FILE Run="/bin/bash">
+<INLINE>
+mkdir -p &emhttp;
+mkdir -p /boot/config/plugins/&name;
+
+# 1. Write the local API proxy (forwards requests to 127.0.0.1:50000)
+cat &lt;&lt; 'EOF' &gt; &emhttp;/api.php
+&lt;?php
+header('Content-Type: application/json');
+
+$baseUrl = 'http://127.0.0.1:50000';
+$action = $_REQUEST['action'] ?? '';
+
+function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart = false) {
+    $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+    if ($method === 'POST') {
+        curl_setopt($ch, CURLOPT_POST, true);
+        if ($isMultipart) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $postFields);
+        } else {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($postFields));
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/x-www-form-urlencoded']);
+        }
+    }
+    $response = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
+    curl_close($ch);
+
+    if ($response === false) {
+        http_response_code(502);
+        return json_encode(['error' => 'LED daemon unreachable on port 50000', 'detail' => $err]);
+    }
+    http_response_code($httpCode ?: 200);
+    return $response ?: json_encode(['status' => 'ok']);
+}
+
+switch ($action) {
+    case 'get_rgb':
+        echo forwardRequest("$baseUrl/rgb/mode", 'GET');
+        break;
+
+    case 'set_rgb':
+        $fields = [
+            'mode'   =&gt; $_POST['mode'] ?? 'off',
+            'light'  =&gt; $_POST['light'] ?? '128',
+            'color0' =&gt; ltrim($_POST['color0'] ?? '0000ff', '#'),
+            'color1' =&gt; ltrim($_POST['color1'] ?? '00ff00', '#')
+        ];
+        echo forwardRequest("$baseUrl/rgb/mode", 'POST', $fields, true);
+        break;
+
+    case 'led_opt':
+        $fields = [
+            'targetLed' =&gt; $_POST['targetLed'] ?? '',
+            'state'     =&gt; $_POST['state'] ?? 'off'
+        ];
+        echo forwardRequest("$baseUrl/led/opt", 'POST', $fields, false);
+        break;
+
+    case 'get_switch':
+        echo forwardRequest("$baseUrl/led/switch", 'GET');
+        break;
+
+    case 'set_switch':
+        $fields = ['switch' =&gt; $_POST['switch'] ?? '1'];
+        echo forwardRequest("$baseUrl/led/switch", 'POST', $fields, false);
+        break;
+
+    case 'disk_state':
+        echo forwardRequest("$baseUrl/disk/state", 'GET');
+        break;
+
+    default:
+        http_response_code(400);
+        echo json_encode(['error' =&gt; 'Invalid action']);
+        break;
+}
+EOF
+
+# 2. Write the Unraid Settings .page file
+cat &lt;&lt; 'EOF' &gt; &emhttp;/LincStationControl.page
+Menu="Utilities"
+Title="LincStation Control"
+Icon="fa-lightbulb-o"
+---
+&lt;?php
+$plugin = "lincstation-control";
+$daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
+?&gt;
+
+&lt;style&gt;
+.ls-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 20px; margin-top: 15px; }
+.ls-card { border: 1px solid rgba(128,128,128,0.25); border-radius: 6px; padding: 16px; background: rgba(128,128,128,0.04); }
+.ls-card h3 { margin-top: 0; border-bottom: 1px solid rgba(128,128,128,0.2); padding-bottom: 8px; }
+.ls-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 12px; }
+.ls-row label { font-weight: bold; min-width: 110px; }
+.ls-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.ls-table th, .ls-table td { padding: 8px; text-align: center; border-bottom: 1px solid rgba(128,128,128,0.18); }
+.ls-table td:first-child, .ls-table th:first-child { text-align: left; font-family: monospace; font-weight: bold; }
+.ls-btn { padding: 5px 12px; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; color: #fff; opacity: 0.9; }
+.ls-btn:hover { opacity: 1; }
+.btn-off { background: #6c757d; }
+.btn-normal { background: #28a745; }
+.btn-warning { background: #dc3545; }
+.btn-alert { background: #e0a800; color: #111; }
+.ls-status-badge { display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+.badge-ok { background: #28a745; color: #fff; }
+.badge-err { background: #dc3545; color: #fff; }
+&lt;/style&gt;
+
+&lt;div style="margin-bottom: 12px;"&gt;
+  &lt;strong&gt;LED Service Status:&lt;/strong&gt;
+  &lt;?php if ($daemonRunning): ?&gt;
+    &lt;span class="ls-status-badge badge-ok"&gt;Running (Port 50000)&lt;/span&gt;
+  &lt;?php else: ?&gt;
+    &lt;span class="ls-status-badge badge-err"&gt;Stopped (/usr/local/sbin/led/led not detected)&lt;/span&gt;
+  &lt;?php endif; ?&gt;
+&lt;/div&gt;
+
+&lt;div class="ls-grid"&gt;
+  &lt;!-- RGB Light Strip Card --&gt;
+  &lt;div class="ls-card"&gt;
+    &lt;h3&gt;Front RGB Light Strip&lt;/h3&gt;
+    &lt;div class="ls-row"&gt;
+      &lt;label for="ls_mode"&gt;Animation Mode&lt;/label&gt;
+      &lt;select id="ls_mode"&gt;
+        &lt;option value="off"&gt;Off&lt;/option&gt;
+        &lt;option value="normal"&gt;Solid (Normal)&lt;/option&gt;
+        &lt;option value="breath"&gt;Breathing&lt;/option&gt;
+        &lt;option value="loop"&gt;Color Loop&lt;/option&gt;
+      &lt;/select&gt;
+    &lt;/div&gt;
+
+    &lt;div class="ls-row"&gt;
+      &lt;label for="ls_light"&gt;Brightness (1–255)&lt;/label&gt;
+      &lt;div style="display:flex; align-items:center; gap:8px;"&gt;
+        &lt;input type="range" id="ls_light" min="1" max="255" value="128" oninput="document.getElementById('ls_light_val').textContent=this.value"&gt;
+        &lt;span id="ls_light_val" style="min-width:30px; font-family:monospace;"&gt;128&lt;/span&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+
+    &lt;div class="ls-row"&gt;
+      &lt;label for="ls_color0"&gt;Primary Color&lt;/label&gt;
+      &lt;input type="color" id="ls_color0" value="#0088ff"&gt;
+    &lt;/div&gt;
+
+    &lt;div class="ls-row"&gt;
+      &lt;label for="ls_color1"&gt;Secondary Color&lt;/label&gt;
+      &lt;input type="color" id="ls_color1" value="#00ff88"&gt;
+    &lt;/div&gt;
+
+    &lt;div style="margin-top: 16px; display:flex; align-items:center; gap:12px;"&gt;
+      &lt;input type="button" value="Apply RGB Settings" onclick="applyRgbSettings()"&gt;
+      &lt;span id="ls_rgb_msg" style="font-size:12px; opacity:0.8;"&gt;&lt;/span&gt;
+    &lt;/div&gt;
+  &lt;/div&gt;
+
+  &lt;!-- Individual Indicator LEDs Card --&gt;
+  &lt;div class="ls-card"&gt;
+    &lt;h3&gt;System &amp;amp; Drive Indicator LEDs&lt;/h3&gt;
+    &lt;table class="ls-table"&gt;
+      &lt;thead&gt;
+        &lt;tr&gt;
+          &lt;th&gt;Indicator&lt;/th&gt;
+          &lt;th&gt;Off&lt;/th&gt;
+          &lt;th&gt;Normal&lt;/th&gt;
+          &lt;th&gt;Warning&lt;/th&gt;
+          &lt;th&gt;Alert&lt;/th&gt;
+        &lt;/tr&gt;
+      &lt;/thead&gt;
+      &lt;tbody id="ls_led_rows"&gt;&lt;/tbody&gt;
+    &lt;/table&gt;
+    &lt;div id="ls_opt_msg" style="margin-top:10px; font-size:12px; opacity:0.8;"&gt;&lt;/div&gt;
+  &lt;/div&gt;
+&lt;/div&gt;
+
+&lt;script&gt;
+const apiEndpoint = '/plugins/lincstation-control/api.php';
+const targets = [
+  { id: 'power',   label: 'Power LED' },
+  { id: 'network', label: 'Network LED' },
+  { id: 'hhd0',    label: 'SATA Bay 0 (hhd0)' },
+  { id: 'hhd1',    label: 'SATA Bay 1 (hhd1)' },
+  { id: 'nvme0',   label: 'NVMe Slot 0' },
+  { id: 'nvme1',   label: 'NVMe Slot 1' },
+  { id: 'nvme2',   label: 'NVMe Slot 2' },
+  { id: 'nvme3',   label: 'NVMe Slot 3' }
+];
+
+function renderLedTable() {
+  const tbody = document.getElementById('ls_led_rows');
+  tbody.innerHTML = targets.map(t =&gt; `
+    &lt;tr&gt;
+      &lt;td title="${t.id}"&gt;${t.label}&lt;/td&gt;
+      &lt;td&gt;&lt;button type="button" class="ls-btn btn-off" onclick="setLedOpt('${t.id}','off')"&gt;Off&lt;/button&gt;&lt;/td&gt;
+      &lt;td&gt;&lt;button type="button" class="ls-btn btn-normal" onclick="setLedOpt('${t.id}','normal')"&gt;Normal&lt;/button&gt;&lt;/td&gt;
+      &lt;td&gt;&lt;button type="button" class="ls-btn btn-warning" onclick="setLedOpt('${t.id}','warning')"&gt;Warning&lt;/button&gt;&lt;/td&gt;
+      &lt;td&gt;&lt;button type="button" class="ls-btn btn-alert" onclick="setLedOpt('${t.id}','alert')"&gt;Alert&lt;/button&gt;&lt;/td&gt;
+    &lt;/tr&gt;
+  `).join('');
+}
+
+async function loadRgbState() {
+  try {
+    const res = await fetch(`${apiEndpoint}?action=get_rgb`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.Mode) document.getElementById('ls_mode').value = data.Mode;
+    if (data.Light) {
+      document.getElementById('ls_light').value = data.Light;
+      document.getElementById('ls_light_val').textContent = data.Light;
+    }
+    if (data.Color0) document.getElementById('ls_color0').value = '#' + data.Color0.replace(/^#/, '');
+    if (data.Color1) document.getElementById('ls_color1').value = '#' + data.Color1.replace(/^#/, '');
+  } catch (e) {
+    console.error('Failed to load RGB state:', e);
+  }
+}
+
+async function applyRgbSettings() {
+  const msg = document.getElementById('ls_rgb_msg');
+  msg.textContent = 'Applying...';
+  const body = new URLSearchParams({
+    action: 'set_rgb',
+    csrf_token: '<?=$var['csrf_token']?>',
+    mode: document.getElementById('ls_mode').value,
+    light: document.getElementById('ls_light').value,
+    color0: document.getElementById('ls_color0').value,
+    color1: document.getElementById('ls_color1').value
+  });
+
+  try {
+    const res = await fetch(apiEndpoint, { method: 'POST', body });
+    msg.textContent = res.ok ? 'Saved.' : 'Error applying settings.';
+  } catch (e) {
+    msg.textContent = 'Request failed.';
+  }
+}
+
+async function setLedOpt(targetLed, state) {
+  const msg = document.getElementById('ls_opt_msg');
+  msg.textContent = `Setting ${targetLed} → ${state}...`;
+  const body = new URLSearchParams({
+    action: 'led_opt',
+    csrf_token: '<?=$var['csrf_token']?>',
+    targetLed,
+    state
+  });
+
+  try {
+    const res = await fetch(apiEndpoint, { method: 'POST', body });
+    msg.textContent = res.ok ? `Updated ${targetLed} to ${state}.` : `Failed updating ${targetLed}.`;
+  } catch (e) {
+    msg.textContent = 'Request failed.';
+  }
+}
+
+renderLedTable();
+loadRgbState();
+&lt;/script&gt;
+EOF
+
+chmod 644 &emhttp;/api.php &emhttp;/LincStationControl.page
+echo ""
+echo "----------------------------------------------------"
+echo " &name; has been installed."
+echo " Access it under Settings -> Utilities -> LincStation Control"
+echo "----------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+<!--
+Cleanup script when plugin is uninstalled
+-->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+rm -rf &emhttp;
+rm -rf /boot/config/plugins/&name;
+echo "&name; has been removed."
+</INLINE>
+</FILE>
+
+</PLUGIN>
