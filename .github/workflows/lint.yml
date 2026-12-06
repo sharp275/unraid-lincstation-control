@@ -1,0 +1,43 @@
+name: Validate Unraid Plugin
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lincstation-control.plg'
+      - '.github/workflows/lint.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lincstation-control.plg'
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install xmllint and PHP CLI
+        run: sudo apt-get update && sudo apt-get install -y libxml2-utils php-cli
+
+      - name: Validate XML syntax with xmllint
+        run: xmllint --noout --noent lincstation-control.plg
+
+      - name: Verify embedded PHP syntax
+        run: |
+          python3 - << 'PYEOF'
+          import re, subprocess, tempfile
+
+          with open('lincstation-control.plg', 'r') as f:
+              content = f.read()
+
+          match = re.search(r"cat << 'EOF' > /usr/local/emhttp/plugins/lincstation-control/api\.php\n(.*?)\nEOF", content, re.S)
+          assert match, "api.php block not found in lincstation-control.plg"
+
+          with tempfile.NamedTemporaryFile(suffix='.php', mode='w', delete=False) as tmp:
+              tmp.write(match.group(1))
+              tmp_path = tmp.name
+
+          subprocess.run(['php', '-l', tmp_path], check=True)
+          PYEOF
