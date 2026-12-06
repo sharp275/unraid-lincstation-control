@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.06">
+<!ENTITY version   "2026.12.06a">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,6 +11,11 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
+###2026.12.06a
+- Enforce 1-second HTTP timeout on telemetry daemon calls to prevent PHP-FPM hangs if the LED service is starting or offline.
+- Validate Unraid CSRF tokens against /var/local/emhttp/var.ini on all mutating POST actions in api.php.
+- Map bay temperatures dynamically from /disk/state DiskPath to SlotName (hhd0-1, nvme0-3) with static fallback when offline.
+
 ###2026.12.06
 - Add UGREEN-style movable Dashboard tile (LincStationDashboard.page) with 6-bay chassis view, live drive/CPU temperatures, interactive bay LED controls (hhd0-1, nvme0-3), and front RGB light strip preview/controls.
 - Add unified telemetry endpoint to api.php reading Unraid disk temperatures, coretemp CPU temperature, RGB state, and daemon /disk/state.
@@ -31,10 +36,27 @@ header('Content-Type: application/json');
 $baseUrl = 'http://127.0.0.1:50000';
 $action = $_REQUEST['action'] ?? '';
 
-function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart = false) {
+function verifyCsrf() {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        http_response_code(405);
+        echo json_encode(['error' => 'POST required']);
+        exit;
+    }
+    $varIni = @parse_ini_file('/var/local/emhttp/var.ini');
+    $expected = $varIni['csrf_token'] ?? '';
+    $provided = $_POST['csrf_token'] ?? '';
+    if ($expected !== '' && !hash_equals($expected, $provided)) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Invalid CSRF token']);
+        exit;
+    }
+}
+
+function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart = false, $timeout = 3) {
     $ch = curl_init($url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 1);
+    curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
     if ($method === 'POST') {
         curl_setopt($ch, CURLOPT_POST, true);
         if ($isMultipart) {
@@ -57,12 +79,25 @@ function forwardRequest($url, $method = 'GET', $postFields = null, $isMultipart 
     return $response ?: json_encode(['status' => 'ok']);
 }
 
+function fetchDaemonQuick($url) {
+    $ctx = stream_context_create([
+        'http' => [
+            'method'        => 'GET',
+            'timeout'       => 1.0,
+            'ignore_errors' => true
+        ]
+    ]);
+    $raw = @file_get_contents($url, false, $ctx);
+    return ($raw !== false && $raw !== '') ? $raw : false;
+}
+
 switch ($action) {
     case 'get_rgb':
         echo forwardRequest("$baseUrl/rgb/mode", 'GET');
         break;
 
     case 'set_rgb':
+        verifyCsrf();
         $fields = [
             'mode'   => $_POST['mode'] ?? 'off',
             'light'  => $_POST['light'] ?? '128',
@@ -73,6 +108,7 @@ switch ($action) {
         break;
 
     case 'led_opt':
+        verifyCsrf();
         $fields = [
             'targetLed' => $_POST['targetLed'] ?? '',
             'state'     => $_POST['state'] ?? 'off'
@@ -85,6 +121,7 @@ switch ($action) {
         break;
 
     case 'set_switch':
+        verifyCsrf();
         $fields = ['switch' => $_POST['switch'] ?? '1'];
         echo forwardRequest("$baseUrl/led/switch", 'POST', $fields, false);
         break;
@@ -116,10 +153,10 @@ switch ($action) {
                 }
             }
         }
-        $rgbRaw = @file_get_contents("$baseUrl/rgb/mode");
-        $diskRaw = @file_get_contents("$baseUrl/disk/state");
+        $rgbRaw = fetchDaemonQuick("$baseUrl/rgb/mode");
+        $diskRaw = fetchDaemonQuick("$baseUrl/disk/state");
         echo json_encode([
-            'running' => ($rgbRaw !== false),
+            'running' => ($rgbRaw !== false || $diskRaw !== false),
             'rgb'     => $rgbRaw ? json_decode($rgbRaw, true) : null,
             'disks'   => $diskRaw ? json_decode($diskRaw, true) : null,
             'temps'   => $temps,
@@ -500,42 +537,42 @@ $mytiles[$pluginname]['column1'] = <<<EOT
           <div class="ls-bay-card" data-bay="0" data-dev="sdb" data-led="hhd0" onclick="lsCycleBay(this)" title="Click to cycle SATA 1 LED">
             <div class="ls-bay-num">01</div>
             <div class="ls-bay-type">SATA</div>
-            <div class="ls-bay-temp" id="ls-temp-sdb">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-hhd0">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-0"></div>
           </div>
           <div class="ls-bay-card" data-bay="1" data-dev="sdc" data-led="hhd1" onclick="lsCycleBay(this)" title="Click to cycle SATA 2 LED">
             <div class="ls-bay-num">02</div>
             <div class="ls-bay-type">SATA</div>
-            <div class="ls-bay-temp" id="ls-temp-sdc">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-hhd1">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-1"></div>
           </div>
           <div class="ls-bay-card" data-bay="2" data-dev="nvme0n1" data-led="nvme0" onclick="lsCycleBay(this)" title="Click to cycle NVMe 1 LED">
             <div class="ls-bay-num">03</div>
             <div class="ls-bay-type">NVMe</div>
-            <div class="ls-bay-temp" id="ls-temp-nvme0n1">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme0">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-2"></div>
           </div>
           <div class="ls-bay-card" data-bay="3" data-dev="nvme1n1" data-led="nvme1" onclick="lsCycleBay(this)" title="Click to cycle NVMe 2 LED">
             <div class="ls-bay-num">04</div>
             <div class="ls-bay-type">NVMe</div>
-            <div class="ls-bay-temp" id="ls-temp-nvme1n1">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme1">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-3"></div>
           </div>
           <div class="ls-bay-card" data-bay="4" data-dev="nvme2n1" data-led="nvme2" onclick="lsCycleBay(this)" title="Click to cycle NVMe 3 LED">
             <div class="ls-bay-num">05</div>
             <div class="ls-bay-type">NVMe</div>
-            <div class="ls-bay-temp" id="ls-temp-nvme2n1">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme2">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-4"></div>
           </div>
           <div class="ls-bay-card" data-bay="5" data-dev="nvme3n1" data-led="nvme3" onclick="lsCycleBay(this)" title="Click to cycle NVMe 4 LED">
             <div class="ls-bay-num">06</div>
             <div class="ls-bay-type">NVMe</div>
-            <div class="ls-bay-temp" id="ls-temp-nvme3n1">-- °C</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme3">-- °C</div>
             <div class="ls-bay-ring"></div>
             <div class="ls-bay-led" id="ls-led-5"></div>
           </div>
@@ -594,6 +631,20 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       const states = ['normal', 'warning', 'alert', 'off'];
       const bayStateIdx = [0, 0, 0, 0, 0, 0];
       const manualOverride = [false, false, false, false, false, false];
+      const fallbackSlotToDev = {
+        hhd0: 'sdb',
+        hhd1: 'sdc',
+        nvme0: 'nvme0n1',
+        nvme1: 'nvme1n1',
+        nvme2: 'nvme2n1',
+        nvme3: 'nvme3n1'
+      };
+
+      function normalizeDiskPath(diskPath, slotName) {
+        if (!diskPath) return fallbackSlotToDev[slotName] || null;
+        const base = diskPath.replace(/^\/dev\//, '');
+        return /^nvme\d+$/.test(base) ? base + 'n1' : base;
+      }
 
       function updateRgbBar(mode, c0, c1) {
         const bar = document.getElementById('ls-rgb-preview');
@@ -654,32 +705,21 @@ $mytiles[$pluginname]['column1'] = <<<EOT
             cpuEl.textContent = res.cpuTemp + ' °C';
             cpuEl.style.color = res.cpuTemp >= 80 ? '#f85149' : '#f0f6fc';
           }
-          if (res.temps) {
-            let sataMax = null, nvmeMax = null;
-            ['sdb', 'sdc', 'nvme0n1', 'nvme1n1', 'nvme2n1', 'nvme3n1'].forEach(function(dev) {
-              const t = res.temps[dev];
-              const el = document.getElementById('ls-temp-' + dev);
-              if (el && t !== undefined) {
-                el.textContent = t + ' °C';
-                if (dev.startsWith('sd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
-                else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
-              }
-            });
-            if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
-            if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
-          }
+
+          let sataMax = null, nvmeMax = null;
           if (res.disks && Array.isArray(res.disks.DiskList)) {
-            let sataMax = null, nvmeMax = null;
             res.disks.DiskList.forEach(function(d) {
-              const card = document.querySelector('#ls-bay-grid .ls-bay-card[data-led="' + d.SlotName + '"]');
+              const slot = d.SlotName;
+              const card = document.querySelector('#ls-bay-grid .ls-bay-card[data-led="' + slot + '"]');
               if (!card) return;
               const idx = parseInt(card.dataset.bay, 10);
-              const dev = card.dataset.dev;
-              const tempEl = document.getElementById('ls-temp-' + dev);
-              const t = (res.temps && res.temps[dev] !== undefined) ? res.temps[dev] : d.Temperature;
+              const dev = normalizeDiskPath(d.DiskPath, slot);
+              if (dev) card.dataset.dev = dev;
+              const tempEl = document.getElementById('ls-temp-' + slot);
+              const t = (res.temps && dev && res.temps[dev] !== undefined) ? res.temps[dev] : d.Temperature;
               if (tempEl && t !== undefined && t !== null) {
                 tempEl.textContent = t + ' °C';
-                if (d.SlotName.startsWith('hhd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
+                if (slot.startsWith('hhd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
                 else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
               }
               if (!manualOverride[idx]) {
@@ -691,9 +731,21 @@ $mytiles[$pluginname]['column1'] = <<<EOT
                 if (led) led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : '');
               }
             });
-            if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
-            if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
+          } else if (res.temps) {
+            Object.keys(fallbackSlotToDev).forEach(function(slot) {
+              const dev = fallbackSlotToDev[slot];
+              const t = res.temps[dev];
+              const tempEl = document.getElementById('ls-temp-' + slot);
+              if (tempEl && t !== undefined) {
+                tempEl.textContent = t + ' °C';
+                if (slot.startsWith('hhd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
+                else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
+              }
+            });
           }
+          if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
+          if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
+
           if (res.rgb) {
             const m = res.rgb.Mode || 'off';
             const l = res.rgb.Light || '128';
