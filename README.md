@@ -26,3 +26,21 @@ An Unraid WebGUI plugin for controlling the front RGB light strip and drive/syst
 2. Paste the raw `.plg` URL and click **Install**:
    ```text
    [https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main/lincstation-control.plg](https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main/lincstation-control.plg)
+   ```
+3. Refresh the **Dashboard** tab to view the **LincStation Control** tile, or open **Settings -> LincStation Control** for full LED controls.
+
+## Hardware Bay & Target Mapping
+
+| Dashboard Bay | Type | Block Device | Daemon `targetLed` |
+| :--- | :--- | :--- | :--- |
+| `01` | 2.5" SATA | `/dev/sdb` | `hhd0` |
+| `02` | 2.5" SATA | `/dev/sdc` | `hhd1` |
+| `03` | M.2 NVMe | `/dev/nvme0n1` | `nvme0` |
+| `04` | M.2 NVMe | `/dev/nvme1n1` | `nvme1` |
+| `05` | M.2 NVMe | `/dev/nvme2n1` | `nvme2` |
+| `06` | M.2 NVMe | `/dev/nvme3n1` | `nvme3` |
+
+## Repository Structure
+
+- `lincstation-control.plg` — Self-contained Unraid plugin installer deploying `api.php`, `LincStationControl.page`, and `LincStationDashboard.page` into `/usr/local/emhttp/plugins/lincstation-control/`.
+- `README.md` — Project documentation and installation guide.
