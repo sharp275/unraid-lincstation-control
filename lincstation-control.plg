@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.05b">
+<!ENTITY version   "2026.12.06">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,8 +11,12 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
-###2026.12.05a
-- Fix XML CDATA wrapping and attach page to Settings -> User Utilities (OtherSettings).
+###2026.12.06
+- Add UGREEN-style movable Dashboard tile (LincStationDashboard.page) with 6-bay chassis view, live drive/CPU temperatures, interactive bay LED controls (hhd0-1, nvme0-3), and front RGB light strip preview/controls.
+- Add unified telemetry endpoint to api.php reading Unraid disk temperatures, coretemp CPU temperature, RGB state, and daemon /disk/state.
+
+###2026.12.05b
+- Initial release with Settings -> User Utilities control page for RGB strip and system/drive indicator LEDs.
 </CHANGES>
 
 <FILE Run="/bin/bash">
@@ -62,8 +66,8 @@ switch ($action) {
         $fields = [
             'mode'   => $_POST['mode'] ?? 'off',
             'light'  => $_POST['light'] ?? '128',
-            'color0' => ltrim($_POST['color0'] ?? '0000ff', '#'),
-            'color1' => ltrim($_POST['color1'] ?? '00ff00', '#')
+            'color0' => '#' . ltrim($_POST['color0'] ?? '0088ff', '#'),
+            'color1' => '#' . ltrim($_POST['color1'] ?? '00ff88', '#')
         ];
         echo forwardRequest("$baseUrl/rgb/mode", 'POST', $fields, true);
         break;
@@ -87,6 +91,40 @@ switch ($action) {
 
     case 'disk_state':
         echo forwardRequest("$baseUrl/disk/state", 'GET');
+        break;
+
+    case 'telemetry':
+        $temps = [];
+        foreach (['/var/local/emhttp/disks.ini', '/var/local/emhttp/devs.ini'] as $ini) {
+            if (file_exists($ini)) {
+                $parsed = parse_ini_file($ini, true);
+                if (is_array($parsed)) {
+                    foreach ($parsed as $sec) {
+                        if (!empty($sec['device']) && isset($sec['temp']) && is_numeric($sec['temp'])) {
+                            $temps[$sec['device']] = (int)$sec['temp'];
+                        }
+                    }
+                }
+            }
+        }
+        $cpuTemp = null;
+        foreach (glob('/sys/class/hwmon/hwmon*/name') as $nf) {
+            if (trim(@file_get_contents($nf)) === 'coretemp') {
+                $tf = dirname($nf) . '/temp1_input';
+                if (file_exists($tf)) {
+                    $cpuTemp = round(((int)trim(file_get_contents($tf))) / 1000);
+                }
+            }
+        }
+        $rgbRaw = @file_get_contents("$baseUrl/rgb/mode");
+        $diskRaw = @file_get_contents("$baseUrl/disk/state");
+        echo json_encode([
+            'running' => ($rgbRaw !== false),
+            'rgb'     => $rgbRaw ? json_decode($rgbRaw, true) : null,
+            'disks'   => $diskRaw ? json_decode($diskRaw, true) : null,
+            'temps'   => $temps,
+            'cpuTemp' => $cpuTemp
+        ]);
         break;
 
     default:
@@ -276,7 +314,413 @@ loadRgbState();
 </script>
 EOF
 
-chmod 644 /usr/local/emhttp/plugins/lincstation-control/api.php /usr/local/emhttp/plugins/lincstation-control/LincStationControl.page
+cat << 'EOF' > /usr/local/emhttp/plugins/lincstation-control/LincStationDashboard.page
+Menu="Dashboard:0"
+Icon="sliders"
+Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'6.12.0-beta5', '>')"
+---
+<?php
+$pluginname = "lincstation-control";
+$csrf = $var['csrf_token'] ?? '';
+$mytiles[$pluginname]['column1'] = <<<EOT
+<tbody id="tblLincStationDash" title="_(LincStation Control)_">
+<tr>
+  <td>
+    <style>
+      .ls-chassis-wrap {
+        background: #14181f;
+        border: 1px solid #262d38;
+        border-radius: 12px;
+        padding: 12px;
+        margin: 4px 0 10px 0;
+        color: #e6edf3;
+        font-family: inherit;
+      }
+      .ls-bay-bezel {
+        background: linear-gradient(180deg, #1b212b 0%, #151a22 100%);
+        border: 1px solid #2d3543;
+        border-radius: 10px;
+        padding: 10px 10px 8px 10px;
+      }
+      .ls-bay-grid {
+        display: grid;
+        grid-template-columns: repeat(6, 1fr);
+        gap: 6px;
+      }
+      .ls-bay-card {
+        background: linear-gradient(180deg, #323a46 0%, #232933 100%);
+        border: 1px solid #414b59;
+        border-radius: 7px;
+        padding: 8px 4px 7px 4px;
+        text-align: center;
+        cursor: pointer;
+        transition: transform 0.12s ease, border-color 0.15s ease;
+        user-select: none;
+      }
+      .ls-bay-card:hover {
+        border-color: #6cb6ff;
+        transform: translateY(-1px);
+      }
+      .ls-bay-num {
+        font-size: 12px;
+        font-weight: 700;
+        color: #f0f6fc;
+        letter-spacing: 0.4px;
+      }
+      .ls-bay-type {
+        font-size: 9px;
+        text-transform: uppercase;
+        color: #8b949e;
+        margin-top: 1px;
+      }
+      .ls-bay-temp {
+        font-size: 11px;
+        font-weight: 600;
+        color: #c9d1d9;
+        margin: 4px 0 14px 0;
+      }
+      .ls-bay-ring {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        border: 1.5px solid #57606a;
+        background: rgba(13, 17, 23, 0.45);
+        margin: 0 auto 7px auto;
+      }
+      .ls-bay-led {
+        height: 4px;
+        width: 72%;
+        margin: 0 auto;
+        border-radius: 3px;
+        background: #3fb950;
+        box-shadow: 0 0 8px rgba(63, 185, 80, 0.75);
+        transition: background 0.2s, box-shadow 0.2s;
+      }
+      .ls-bay-led.warn { background: #d29922; box-shadow: 0 0 8px rgba(210, 153, 34, 0.8); }
+      .ls-bay-led.alert { background: #f85149; box-shadow: 0 0 8px rgba(248, 81, 73, 0.85); }
+      .ls-bay-led.off { background: #484f58; box-shadow: none; }
+      .ls-rgb-bar-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 9px;
+        padding: 0 2px;
+      }
+      .ls-rgb-strip {
+        height: 6px;
+        width: 58%;
+        border-radius: 4px;
+        background: linear-gradient(90deg, #0088ff, #00ff88);
+        box-shadow: 0 0 10px rgba(0, 136, 255, 0.55);
+        transition: all 0.25s ease;
+      }
+      .ls-brand-tag {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        color: #8b949e;
+      }
+      .ls-metrics-row {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid #262d38;
+      }
+      .ls-metric-box {
+        padding: 2px 4px;
+      }
+      .ls-metric-label {
+        font-size: 11px;
+        color: #8b949e;
+      }
+      .ls-metric-val {
+        font-size: 16px;
+        font-weight: 700;
+        color: #f0f6fc;
+        margin-top: 2px;
+      }
+      .ls-pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 10px;
+        align-items: center;
+      }
+      .ls-pill {
+        background: #1b222c;
+        border: 1px solid #30363d;
+        color: #c9d1d9;
+        border-radius: 999px;
+        padding: 4px 11px;
+        font-size: 11px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .ls-pill:hover {
+        border-color: #58a6ff;
+        color: #ffffff;
+      }
+      .ls-rgb-drawer {
+        display: none;
+        margin-top: 8px;
+        padding: 8px 10px;
+        background: #1b212b;
+        border: 1px solid #2d3543;
+        border-radius: 8px;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .ls-rgb-drawer.open { display: flex; }
+    </style>
+
+    <span class='tile-header'>
+      <span class='tile-header-left'>
+        <i class='fa fa-sliders f32'></i>
+        <div class='section'>_(LincStation Control)_<br>
+          <span id='ls-dash-status'>Connecting...</span>
+        </div>
+      </span>
+      <span class='tile-header-right'>
+        <span class='tile-header-right-controls'>
+          <a href="/Settings/LincStationControl" title="_(Go to LincStation Control settings)_">
+            <i class="fa fa-fw fa-cog control"></i>
+          </a>
+        </span>
+      </span>
+    </span>
+
+    <div class="ls-chassis-wrap">
+      <div class="ls-bay-bezel">
+        <div class="ls-bay-grid" id="ls-bay-grid">
+          <div class="ls-bay-card" data-bay="0" data-dev="sdb" data-led="hhd0" onclick="lsCycleBay(this)" title="Click to cycle SATA 1 LED">
+            <div class="ls-bay-num">01</div>
+            <div class="ls-bay-type">SATA</div>
+            <div class="ls-bay-temp" id="ls-temp-sdb">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-0"></div>
+          </div>
+          <div class="ls-bay-card" data-bay="1" data-dev="sdc" data-led="hhd1" onclick="lsCycleBay(this)" title="Click to cycle SATA 2 LED">
+            <div class="ls-bay-num">02</div>
+            <div class="ls-bay-type">SATA</div>
+            <div class="ls-bay-temp" id="ls-temp-sdc">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-1"></div>
+          </div>
+          <div class="ls-bay-card" data-bay="2" data-dev="nvme0n1" data-led="nvme0" onclick="lsCycleBay(this)" title="Click to cycle NVMe 1 LED">
+            <div class="ls-bay-num">03</div>
+            <div class="ls-bay-type">NVMe</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme0n1">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-2"></div>
+          </div>
+          <div class="ls-bay-card" data-bay="3" data-dev="nvme1n1" data-led="nvme1" onclick="lsCycleBay(this)" title="Click to cycle NVMe 2 LED">
+            <div class="ls-bay-num">04</div>
+            <div class="ls-bay-type">NVMe</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme1n1">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-3"></div>
+          </div>
+          <div class="ls-bay-card" data-bay="4" data-dev="nvme2n1" data-led="nvme2" onclick="lsCycleBay(this)" title="Click to cycle NVMe 3 LED">
+            <div class="ls-bay-num">05</div>
+            <div class="ls-bay-type">NVMe</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme2n1">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-4"></div>
+          </div>
+          <div class="ls-bay-card" data-bay="5" data-dev="nvme3n1" data-led="nvme3" onclick="lsCycleBay(this)" title="Click to cycle NVMe 4 LED">
+            <div class="ls-bay-num">06</div>
+            <div class="ls-bay-type">NVMe</div>
+            <div class="ls-bay-temp" id="ls-temp-nvme3n1">-- °C</div>
+            <div class="ls-bay-ring"></div>
+            <div class="ls-bay-led" id="ls-led-5"></div>
+          </div>
+        </div>
+        <div class="ls-rgb-bar-row">
+          <div class="ls-rgb-strip" id="ls-rgb-preview"></div>
+          <span class="ls-brand-tag">LINCSTATION N2</span>
+        </div>
+      </div>
+
+      <div class="ls-metrics-row">
+        <div class="ls-metric-box">
+          <div class="ls-metric-label"><i class="fa fa-microchip"></i> CPU</div>
+          <div class="ls-metric-val" id="ls-cpu-temp">-- °C</div>
+        </div>
+        <div class="ls-metric-box">
+          <div class="ls-metric-label"><i class="fa fa-hdd-o"></i> SATA</div>
+          <div class="ls-metric-val" id="ls-sata-max">-- °C</div>
+        </div>
+        <div class="ls-metric-box">
+          <div class="ls-metric-label"><i class="fa fa-bolt"></i> NVMe</div>
+          <div class="ls-metric-val" id="ls-nvme-max">-- °C</div>
+        </div>
+      </div>
+
+      <div class="ls-pill-row">
+        <button type="button" class="ls-pill" onclick="document.getElementById('ls-rgb-drawer').classList.toggle('open')">
+          <i class="fa fa-lightbulb-o"></i> RGB Strip
+        </button>
+        <button type="button" class="ls-pill" onclick="lsSetAllBays('normal')">
+          <i class="fa fa-check-circle"></i> All Normal
+        </button>
+        <button type="button" class="ls-pill" onclick="lsSetAllBays('off')">
+          <i class="fa fa-power-off"></i> LEDs Off
+        </button>
+      </div>
+
+      <div class="ls-rgb-drawer" id="ls-rgb-drawer">
+        <select id="ls-dash-mode" onchange="lsDashSetRgb()" style="background:#14181f;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;">
+          <option value="off">Off</option>
+          <option value="normal">Normal</option>
+          <option value="breath">Breathing</option>
+          <option value="loop">Loop</option>
+        </select>
+        <input type="color" id="ls-dash-c0" value="#0088ff" onchange="lsDashSetRgb()" style="height:24px;width:32px;border:none;background:none;padding:0;cursor:pointer;">
+        <input type="color" id="ls-dash-c1" value="#00ff88" onchange="lsDashSetRgb()" style="height:24px;width:32px;border:none;background:none;padding:0;cursor:pointer;">
+        <input type="range" id="ls-dash-light" min="1" max="255" value="128" onchange="lsDashSetRgb()" style="width:95px;">
+        <span id="ls-dash-light-val" style="font-size:11px;color:#8b949e;">128</span>
+      </div>
+    </div>
+
+    <script>
+    (function() {
+      const API = '/plugins/lincstation-control/api.php';
+      const CSRF = '$csrf';
+      const states = ['normal', 'warning', 'alert', 'off'];
+      const bayStateIdx = [0, 0, 0, 0, 0, 0];
+      const manualOverride = [false, false, false, false, false, false];
+
+      function updateRgbBar(mode, c0, c1) {
+        const bar = document.getElementById('ls-rgb-preview');
+        if (!bar) return;
+        if (mode === 'off') {
+          bar.style.background = '#2d333b';
+          bar.style.boxShadow = 'none';
+        } else if (mode === 'normal') {
+          bar.style.background = c0;
+          bar.style.boxShadow = '0 0 10px ' + c0 + '99';
+        } else {
+          bar.style.background = 'linear-gradient(90deg, ' + c0 + ', ' + c1 + ')';
+          bar.style.boxShadow = '0 0 10px ' + c0 + '88';
+        }
+      }
+
+      window.lsCycleBay = function(el) {
+        const idx = parseInt(el.dataset.bay, 10);
+        manualOverride[idx] = true;
+        bayStateIdx[idx] = (bayStateIdx[idx] + 1) % states.length;
+        const st = states[bayStateIdx[idx]];
+        const led = document.getElementById('ls-led-' + idx);
+        led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : st === 'off' ? ' off' : '');
+        $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: el.dataset.led, state: st });
+      };
+
+      window.lsSetAllBays = function(st) {
+        document.querySelectorAll('#ls-bay-grid .ls-bay-card').forEach(function(el, i) {
+          manualOverride[i] = (st === 'off');
+          bayStateIdx[i] = states.indexOf(st);
+          const led = document.getElementById('ls-led-' + i);
+          led.className = 'ls-bay-led' + (st === 'off' ? ' off' : '');
+          $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: el.dataset.led, state: st });
+        });
+      };
+
+      window.lsDashSetRgb = function() {
+        const mode = document.getElementById('ls-dash-mode').value;
+        const light = document.getElementById('ls-dash-light').value;
+        const c0 = document.getElementById('ls-dash-c0').value;
+        const c1 = document.getElementById('ls-dash-c1').value;
+        document.getElementById('ls-dash-light-val').textContent = light;
+        updateRgbBar(mode, c0, c1);
+        $.post(API, { csrf_token: CSRF, action: 'set_rgb', mode: mode, light: light, color0: c0, color1: c1 });
+      };
+
+      function refreshTelemetry() {
+        $.getJSON(API, { action: 'telemetry' }, function(res) {
+          if (!res) return;
+          const statusEl = document.getElementById('ls-dash-status');
+          if (statusEl) {
+            statusEl.innerHTML = res.running
+              ? '<span class="green-text">Running · ' + ((res.rgb && res.rgb.Mode) ? res.rgb.Mode : 'Ready') + '</span>'
+              : '<span class="red-text">Daemon Offline</span>';
+          }
+          if (res.cpuTemp !== null && res.cpuTemp !== undefined) {
+            const cpuEl = document.getElementById('ls-cpu-temp');
+            cpuEl.textContent = res.cpuTemp + ' °C';
+            cpuEl.style.color = res.cpuTemp >= 80 ? '#f85149' : '#f0f6fc';
+          }
+          if (res.temps) {
+            let sataMax = null, nvmeMax = null;
+            ['sdb', 'sdc', 'nvme0n1', 'nvme1n1', 'nvme2n1', 'nvme3n1'].forEach(function(dev) {
+              const t = res.temps[dev];
+              const el = document.getElementById('ls-temp-' + dev);
+              if (el && t !== undefined) {
+                el.textContent = t + ' °C';
+                if (dev.startsWith('sd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
+                else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
+              }
+            });
+            if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
+            if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
+          }
+          if (res.disks && Array.isArray(res.disks.DiskList)) {
+            let sataMax = null, nvmeMax = null;
+            res.disks.DiskList.forEach(function(d) {
+              const card = document.querySelector('#ls-bay-grid .ls-bay-card[data-led="' + d.SlotName + '"]');
+              if (!card) return;
+              const idx = parseInt(card.dataset.bay, 10);
+              const dev = card.dataset.dev;
+              const tempEl = document.getElementById('ls-temp-' + dev);
+              const t = (res.temps && res.temps[dev] !== undefined) ? res.temps[dev] : d.Temperature;
+              if (tempEl && t !== undefined && t !== null) {
+                tempEl.textContent = t + ' °C';
+                if (d.SlotName.startsWith('hhd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
+                else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
+              }
+              if (!manualOverride[idx]) {
+                let st = 'normal';
+                if (d.Health === false) st = 'alert';
+                else if (typeof t === 'number' && t >= 55) st = 'warning';
+                bayStateIdx[idx] = states.indexOf(st);
+                const led = document.getElementById('ls-led-' + idx);
+                if (led) led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : '');
+              }
+            });
+            if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
+            if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
+          }
+          if (res.rgb) {
+            const m = res.rgb.Mode || 'off';
+            const l = res.rgb.Light || '128';
+            const c0 = res.rgb.Color0 ? (res.rgb.Color0.startsWith('#') ? res.rgb.Color0 : '#' + res.rgb.Color0) : '#0088ff';
+            const c1 = res.rgb.Color1 ? (res.rgb.Color1.startsWith('#') ? res.rgb.Color1 : '#' + res.rgb.Color1) : '#00ff88';
+            document.getElementById('ls-dash-mode').value = m;
+            document.getElementById('ls-dash-light').value = l;
+            document.getElementById('ls-dash-light-val').textContent = l;
+            document.getElementById('ls-dash-c0').value = c0;
+            document.getElementById('ls-dash-c1').value = c1;
+            updateRgbBar(m, c0, c1);
+          }
+        });
+      }
+
+      refreshTelemetry();
+      setInterval(refreshTelemetry, 10000);
+    })();
+    </script>
+  </td>
+</tr>
+</tbody>
+EOT;
+?>
+EOF
+
+chmod 644 /usr/local/emhttp/plugins/lincstation-control/api.php /usr/local/emhttp/plugins/lincstation-control/LincStationControl.page /usr/local/emhttp/plugins/lincstation-control/LincStationDashboard.page
 ]]></INLINE>
 </FILE>
 
