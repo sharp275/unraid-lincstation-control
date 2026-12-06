@@ -2,11 +2,10 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.05a">
+<!ENTITY version   "2026.12.05b">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
-<!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
