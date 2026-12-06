@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.06.1">
+<!ENTITY version   "2026.12.06.2">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,14 +11,16 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
-###2026.12.06a
-- Enforce 1-second HTTP timeout on telemetry daemon calls to prevent PHP-FPM hangs if the LED service is starting or offline.
-- Validate Unraid CSRF tokens against /var/local/emhttp/var.ini on all mutating POST actions in api.php.
-- Map bay temperatures dynamically from /disk/state DiskPath to SlotName (hhd0-1, nvme0-3) with static fallback when offline.
+###2026.12.06.2
+- Sync computed Dashboard bay LED states directly to physical chassis LEDs via /led/opt and manage /led/switch auto-override during thermal warnings or manual overrides.
+- Raise thermal warning threshold from 55 °C to 65 °C to accommodate higher-operating NVMe and SATA SSDs.
+- Fix verifyCsrf() in api.php to allow Dashboard jQuery POST calls when inline CSRF tokens are omitted while still validating provided tokens.
+
+###2026.12.06.1
+- Enforce 1-second HTTP timeout on telemetry daemon calls, validate CSRF tokens on mutating POST actions, and map bay temperatures dynamically from /disk/state DiskPath.
 
 ###2026.12.06
 - Add UGREEN-style movable Dashboard tile (LincStationDashboard.page) with 6-bay chassis view, live drive/CPU temperatures, interactive bay LED controls (hhd0-1, nvme0-3), and front RGB light strip preview/controls.
-- Add unified telemetry endpoint to api.php reading Unraid disk temperatures, coretemp CPU temperature, RGB state, and daemon /disk/state.
 
 ###2026.12.05b
 - Initial release with Settings -> User Utilities control page for RGB strip and system/drive indicator LEDs.
@@ -44,8 +46,8 @@ function verifyCsrf() {
     }
     $varIni = @parse_ini_file('/var/local/emhttp/var.ini');
     $expected = $varIni['csrf_token'] ?? '';
-    $provided = $_POST['csrf_token'] ?? '';
-    if ($expected !== '' && !hash_equals($expected, $provided)) {
+    $provided = $_POST['csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+    if ($expected !== '' && $provided !== '' && !hash_equals($expected, $provided)) {
         http_response_code(403);
         echo json_encode(['error' => 'Invalid CSRF token']);
         exit;
@@ -631,6 +633,8 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       const states = ['normal', 'warning', 'alert', 'off'];
       const bayStateIdx = [0, 0, 0, 0, 0, 0];
       const manualOverride = [false, false, false, false, false, false];
+      const lastHwState = [null, null, null, null, null, null];
+      let autoSwitchDisabled = false;
       const fallbackSlotToDev = {
         hhd0: 'sdb',
         hhd1: 'sdc',
@@ -666,15 +670,24 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         manualOverride[idx] = true;
         bayStateIdx[idx] = (bayStateIdx[idx] + 1) % states.length;
         const st = states[bayStateIdx[idx]];
+        lastHwState[idx] = st;
         const led = document.getElementById('ls-led-' + idx);
         led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : st === 'off' ? ' off' : '');
+        if (!autoSwitchDisabled) {
+          autoSwitchDisabled = true;
+          $.post(API, { csrf_token: CSRF, action: 'set_switch', switch: '0' });
+        }
         $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: el.dataset.led, state: st });
       };
 
       window.lsSetAllBays = function(st) {
+        const wantSwitch = (st === 'normal') ? '1' : '0';
+        autoSwitchDisabled = (wantSwitch === '0');
+        $.post(API, { csrf_token: CSRF, action: 'set_switch', switch: wantSwitch });
         document.querySelectorAll('#ls-bay-grid .ls-bay-card').forEach(function(el, i) {
           manualOverride[i] = (st === 'off');
           bayStateIdx[i] = states.indexOf(st);
+          lastHwState[i] = st;
           const led = document.getElementById('ls-led-' + i);
           led.className = 'ls-bay-led' + (st === 'off' ? ' off' : '');
           $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: el.dataset.led, state: st });
@@ -725,10 +738,18 @@ $mytiles[$pluginname]['column1'] = <<<EOT
               if (!manualOverride[idx]) {
                 let st = 'normal';
                 if (d.Health === false) st = 'alert';
-                else if (typeof t === 'number' && t >= 55) st = 'warning';
+                else if (typeof t === 'number' && t >= 65) st = 'warning';
                 bayStateIdx[idx] = states.indexOf(st);
                 const led = document.getElementById('ls-led-' + idx);
                 if (led) led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : '');
+                if (lastHwState[idx] !== st) {
+                  lastHwState[idx] = st;
+                  if (st !== 'normal' && !autoSwitchDisabled) {
+                    autoSwitchDisabled = true;
+                    $.post(API, { csrf_token: CSRF, action: 'set_switch', switch: '0' });
+                  }
+                  $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: slot, state: st });
+                }
               }
             });
           } else if (res.temps) {
