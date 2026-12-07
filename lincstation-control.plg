@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.06.4">
+<!ENTITY version   "2026.12.06.5">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,29 +11,31 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
+###2026.12.06.5
+- Restore front RGB Strip controls and Night Mode RGB save/restore on LincStation N1.
+- Fix All Normal button to also clear server-side Night Mode state so telemetry refreshes do not revert bay LEDs to off.
+
 ###2026.12.06.4
 - Fix /led/switch payload compatibility across N1 (enabled=true/false) and N2 (switch=1/0), stopping N1's 5-second led_keeper loop from turning off hhd0 and hhd1.
 - Fix LED Service Status detection in Settings to recognize both N1's go_8130_led_linux binary and N2's led binary.
-- Hide front RGB strip controls on N1 hardware (no physical RGB strip) while keeping full RGB controls on N2 and Night Mode support on both models.
 
 ###2026.12.06.3
 - Fix LincStation N1 SATA bay mapping where /disk/state returns an empty SlotName ("") for /dev/sdb and /dev/sdc (HwPath /17/0 and /17/1) instead of hhd0 and hhd1.
 - Auto-detect LincStation model label (N1/N2) on the Dashboard chassis tile.
-- Add Night Mode (Dashboard toggle pill + configurable Settings schedule via cron) to turn off the front RGB strip and all system/drive LEDs during quiet hours and restore them automatically.
+- Add Night Mode (Dashboard toggle pill + configurable Settings schedule via cron).
 
 ###2026.12.06.2
 - Sync computed Dashboard bay LED states directly to physical chassis LEDs via /led/opt and manage /led/switch auto-override during thermal warnings or manual overrides.
-- Raise thermal warning threshold from 55 °C to 65 °C to accommodate higher-operating NVMe and SATA SSDs.
-- Fix verifyCsrf() in api.php to allow Dashboard jQuery POST calls when inline CSRF tokens are omitted while still validating provided tokens.
+- Raise thermal warning threshold from 55 °C to 65 °C.
 
 ###2026.12.06.1
 - Enforce 1-second HTTP timeout on telemetry daemon calls, validate CSRF tokens on mutating POST actions, and map bay temperatures dynamically from /disk/state DiskPath.
 
 ###2026.12.06
-- Add UGREEN-style movable Dashboard tile (LincStationDashboard.page) with 6-bay chassis view, live drive/CPU temperatures, interactive bay LED controls (hhd0-1, nvme0-3), and front RGB light strip preview/controls.
+- Add movable Dashboard tile (LincStationDashboard.page) with 6-bay chassis view, live drive/CPU temperatures, interactive bay LED controls, and front RGB light strip controls.
 
 ###2026.12.05b
-- Initial release with Settings -> User Utilities control page for RGB strip and system/drive indicator LEDs.
+- Initial release with Settings -> User Utilities control page.
 </CHANGES>
 
 <FILE Run="/bin/bash">
@@ -136,44 +138,39 @@ function setNightModeState($turnOn) {
     $targets = ['power', 'network', 'hhd0', 'hhd1', 'nvme0', 'nvme1', 'nvme2', 'nvme3'];
 
     if ($turnOn) {
-        if (!$isN1) {
-            $ctx = stream_context_create(['http' => ['timeout' => 1.0, 'ignore_errors' => true]]);
-            $rgbRaw = @file_get_contents("$baseUrl/rgb/mode", false, $ctx);
-            if ($rgbRaw) {
-                $rgb = json_decode($rgbRaw, true);
-                if (is_array($rgb) && ($rgb['Mode'] ?? 'off') !== 'off') {
-                    $cfg['saved_mode']   = $rgb['Mode'];
-                    $cfg['saved_light']  = (string)($rgb['Light'] ?? '128');
-                    $cfg['saved_color0'] = '#' . ltrim($rgb['Color0'] ?? '0088ff', '#');
-                    $cfg['saved_color1'] = '#' . ltrim($rgb['Color1'] ?? '00ff88', '#');
-                }
+        $ctx = stream_context_create(['http' => ['timeout' => 1.0, 'ignore_errors' => true]]);
+        $rgbRaw = @file_get_contents("$baseUrl/rgb/mode", false, $ctx);
+        if ($rgbRaw) {
+            $rgb = json_decode($rgbRaw, true);
+            if (is_array($rgb) && ($rgb['Mode'] ?? 'off') !== 'off') {
+                $cfg['saved_mode']   = $rgb['Mode'];
+                $cfg['saved_light']  = (string)($rgb['Light'] ?? '128');
+                $cfg['saved_color0'] = '#' . ltrim($rgb['Color0'] ?? '0088ff', '#');
+                $cfg['saved_color1'] = '#' . ltrim($rgb['Color1'] ?? '00ff88', '#');
             }
-            daemonPost("$baseUrl/rgb/mode", [
-                'mode'   => 'off',
-                'light'  => $cfg['saved_light'],
-                'color0' => $cfg['saved_color0'],
-                'color1' => $cfg['saved_color1']
-            ], true);
         }
         setDaemonSwitch(false);
+        daemonPost("$baseUrl/rgb/mode", [
+            'mode'   => 'off',
+            'light'  => $cfg['saved_light'],
+            'color0' => $cfg['saved_color0'],
+            'color1' => $cfg['saved_color1']
+        ], true);
         foreach ($targets as $t) {
             daemonPost("$baseUrl/led/opt", ['targetLed' => $t, 'state' => 'off'], false);
         }
         $cfg['active'] = '1';
         saveNightConfig($cfg);
     } else {
-        if (!$isN1) {
-            daemonPost("$baseUrl/rgb/mode", [
-                'mode'   => $cfg['saved_mode'] ?: 'normal',
-                'light'  => $cfg['saved_light'] ?: '128',
-                'color0' => $cfg['saved_color0'] ?: '#0088ff',
-                'color1' => $cfg['saved_color1'] ?: '#00ff88'
-            ], true);
-        }
+        daemonPost("$baseUrl/rgb/mode", [
+            'mode'   => $cfg['saved_mode'] ?: 'normal',
+            'light'  => $cfg['saved_light'] ?: '128',
+            'color0' => $cfg['saved_color0'] ?: '#0088ff',
+            'color1' => $cfg['saved_color1'] ?: '#00ff88'
+        ], true);
         foreach ($targets as $t) {
             daemonPost("$baseUrl/led/opt", ['targetLed' => $t, 'state' => 'normal'], false);
         }
-        // Keep N1's 5-second auto-loop disabled so hhd0/hhd1 stay lit
         setDaemonSwitch(!$isN1);
         $cfg['active'] = '0';
         saveNightConfig($cfg);
@@ -287,7 +284,6 @@ switch ($action) {
         $rawVal = $_POST['enabled'] ?? ($_POST['switch'] ?? '1');
         $isTrue = ($rawVal === '1' || $rawVal === 'true');
         if (isN1Hardware()) {
-            // Keep N1's 5-second auto-loop disabled so hhd0/hhd1 aren't turned off
             $isTrue = false;
         }
         $fields = [
@@ -415,7 +411,6 @@ $daemonLabel = $isN1 ? "go_8130_led_linux" : "led";
 
 <div class="ls-grid">
   <div class="ls-card">
-    <?php if (!$isN1): ?>
     <h3>Front RGB Light Strip</h3>
     <div class="ls-row">
       <label for="ls_mode">Animation Mode</label>
@@ -449,9 +444,8 @@ $daemonLabel = $isN1 ? "go_8130_led_linux" : "led";
       <input type="button" value="Apply RGB Settings" onclick="applyRgbSettings()">
       <span id="ls_rgb_msg" style="font-size:12px; opacity:0.8;"></span>
     </div>
-    <?php endif; ?>
 
-    <h3 style="<?=$isN1 ? 'margin-top: 0;' : 'margin-top: 24px;'?>">Night Mode (LED Blackout)</h3>
+    <h3 style="margin-top: 24px;">Night Mode (LED Blackout)</h3>
     <div class="ls-row">
       <label for="ls_night_enabled">Enable Schedule</label>
       <input type="checkbox" id="ls_night_enabled">
@@ -518,7 +512,6 @@ function renderLedTable() {
 }
 
 async function loadRgbState() {
-  if (isN1) return;
   try {
     const res = await fetch(`${apiEndpoint}?action=get_rgb`); if (!res.ok) return; const data = await res.json(); if (data.Mode) document.getElementById('ls_mode').value = data.Mode; if (data.Light) { document.getElementById('ls_light').value = data.Light; document.getElementById('ls_light_val').textContent = data.Light; } if (data.Color0) document.getElementById('ls_color0').value = '#' + data.Color0.replace(/^#/, ''); if (data.Color1) document.getElementById('ls_color1').value = '#' + data.Color1.replace(/^#/, ''); } catch (e) { console.error('Failed to load RGB state:', e); } }  async function loadNightState() { try { const res = await fetch(`${apiEndpoint}?action=get_night_mode`);
     if (!res.ok) return;
@@ -629,7 +622,6 @@ $pluginname = "lincstation-control";
 $csrf = $var['csrf_token'] ?? '';
 $isN1 = isN1Hardware();
 $modelLabel = $isN1 ? 'LINCSTATION N1' : 'LINCSTATION N2';
-$rgbDisplay = $isN1 ? 'display:none;' : '';
 $mytiles[$pluginname]['column1'] = <<<EOT
 <tbody id="tblLincStationDash" title="_(LincStation Control)_">
 <tr>
@@ -850,7 +842,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
           </div>
         </div>
         <div class="ls-rgb-bar-row">
-          <div class="ls-rgb-strip" id="ls-rgb-preview" style="$rgbDisplay"></div>
+          <div class="ls-rgb-strip" id="ls-rgb-preview"></div>
           <span class="ls-brand-tag">$modelLabel</span>
         </div>
       </div>
@@ -871,7 +863,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       </div>
 
       <div class="ls-pill-row">
-        <button type="button" class="ls-pill" style="$rgbDisplay" onclick="document.getElementById('ls-rgb-drawer').classList.toggle('open')">
+        <button type="button" class="ls-pill" onclick="document.getElementById('ls-rgb-drawer').classList.toggle('open')">
           <i class="fa fa-lightbulb-o"></i> RGB Strip
         </button>
         <button type="button" class="ls-pill" onclick="lsSetAllBays('normal')">
@@ -968,7 +960,12 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         const wantSwitch = (st === 'normal' && !isN1Model) ? '1' : '0';
         const wantBool = (wantSwitch === '1') ? 'true' : 'false';
         autoSwitchDisabled = (wantSwitch === '0');
-        if (st === 'normal') nightModeActive = false;
+        if (st === 'normal' && nightModeActive) {
+          nightModeActive = false;
+          const pill = document.getElementById('ls-night-pill');
+          if (pill) pill.classList.remove('active');
+          $.post(API, { csrf_token: CSRF, action: 'set_night_mode', active: '0' });
+        }
         $.post(API, { csrf_token: CSRF, action: 'set_switch', enabled: wantBool, switch: wantSwitch });
         document.querySelectorAll('#ls-bay-grid .ls-bay-card').forEach(function(el, i) {
           manualOverride[i] = (st === 'off');
@@ -1020,8 +1017,6 @@ $mytiles[$pluginname]['column1'] = <<<EOT
               statusEl.innerHTML = '<span class="red-text">Daemon Offline</span>';
             } else if (nightModeActive) {
               statusEl.innerHTML = '<span class="orange-text">Running · Night Mode</span>';
-            } else if (isN1Model) {
-              statusEl.innerHTML = '<span class="green-text">Running · Ready</span>';
             } else {
               statusEl.innerHTML = '<span class="green-text">Running · ' + ((res.rgb && res.rgb.Mode) ? res.rgb.Mode : 'Ready') + '</span>';
             }
@@ -1089,7 +1084,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
           if (sataMax !== null) document.getElementById('ls-sata-max').textContent = sataMax + ' °C';
           if (nvmeMax !== null) document.getElementById('ls-nvme-max').textContent = nvmeMax + ' °C';
 
-          if (!isN1Model && res.rgb) {
+          if (res.rgb) {
             const m = res.rgb.Mode || 'off';
             const l = res.rgb.Light || '128';
             const c0 = res.rgb.Color0 ? (res.rgb.Color0.startsWith('#') ? res.rgb.Color0 : '#' + res.rgb.Color0) : '#0088ff';
