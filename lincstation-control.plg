@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.06.5">
+<!ENTITY version   "2026.12.06.6">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,12 +11,15 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
+###2026.12.06.6
+- Fix N1 /led/switch handling: treat enabled=true/false as the master LED power switch on N1 (enabled=true for active LEDs, enabled=false for Night Mode and LEDs Off).
+
 ###2026.12.06.5
 - Restore front RGB Strip controls and Night Mode RGB save/restore on LincStation N1.
 - Fix All Normal button to also clear server-side Night Mode state so telemetry refreshes do not revert bay LEDs to off.
 
 ###2026.12.06.4
-- Fix /led/switch payload compatibility across N1 (enabled=true/false) and N2 (switch=1/0), stopping N1's 5-second led_keeper loop from turning off hhd0 and hhd1.
+- Fix /led/switch payload compatibility across N1 (enabled=true/false) and N2 (switch=1/0).
 - Fix LED Service Status detection in Settings to recognize both N1's go_8130_led_linux binary and N2's led binary.
 
 ###2026.12.06.3
@@ -134,7 +137,6 @@ function setDaemonSwitch($enable) {
 function setNightModeState($turnOn) {
     global $baseUrl;
     $cfg = loadNightConfig();
-    $isN1 = isN1Hardware();
     $targets = ['power', 'network', 'hhd0', 'hhd1', 'nvme0', 'nvme1', 'nvme2', 'nvme3'];
 
     if ($turnOn) {
@@ -162,6 +164,7 @@ function setNightModeState($turnOn) {
         $cfg['active'] = '1';
         saveNightConfig($cfg);
     } else {
+        setDaemonSwitch(true);
         daemonPost("$baseUrl/rgb/mode", [
             'mode'   => $cfg['saved_mode'] ?: 'normal',
             'light'  => $cfg['saved_light'] ?: '128',
@@ -171,7 +174,6 @@ function setNightModeState($turnOn) {
         foreach ($targets as $t) {
             daemonPost("$baseUrl/led/opt", ['targetLed' => $t, 'state' => 'normal'], false);
         }
-        setDaemonSwitch(!$isN1);
         $cfg['active'] = '0';
         saveNightConfig($cfg);
     }
@@ -283,9 +285,6 @@ switch ($action) {
         verifyCsrf();
         $rawVal = $_POST['enabled'] ?? ($_POST['switch'] ?? '1');
         $isTrue = ($rawVal === '1' || $rawVal === 'true');
-        if (isN1Hardware()) {
-            $isTrue = false;
-        }
         $fields = [
             'enabled' => $isTrue ? 'true' : 'false',
             'switch'  => $isTrue ? '1' : '0'
@@ -584,10 +583,10 @@ async function applyRgbSettings() {
 async function setLedOpt(targetLed, state) {
   const msg = document.getElementById('ls_opt_msg');
   msg.textContent = `Setting ${targetLed} ->${state}...`;
-  if (isN1) {
+  if (isN1 && state !== 'off') {
     await fetch(apiEndpoint, {
       method: 'POST',
-      body: new URLSearchParams({ action: 'set_switch', csrf_token: '<?=$var['csrf_token']?>', enabled: 'false' })
+      body: new URLSearchParams({ action: 'set_switch', csrf_token: '<?=$var['csrf_token']?>', enabled: 'true' })
     });
   }
   const body = new URLSearchParams({
@@ -949,7 +948,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         lastHwState[idx] = st;
         const led = document.getElementById('ls-led-' + idx);
         led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : st === 'off' ? ' off' : '');
-        if (!autoSwitchDisabled) {
+        if (!isN1Model && !autoSwitchDisabled) {
           autoSwitchDisabled = true;
           $.post(API, { csrf_token: CSRF, action: 'set_switch', enabled: 'false', switch: '0' });
         }
@@ -957,7 +956,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       };
 
       window.lsSetAllBays = function(st) {
-        const wantSwitch = (st === 'normal' && !isN1Model) ? '1' : '0';
+        const wantSwitch = (st === 'normal') ? '1' : '0';
         const wantBool = (wantSwitch === '1') ? 'true' : 'false';
         autoSwitchDisabled = (wantSwitch === '0');
         if (st === 'normal' && nightModeActive) {
@@ -1027,11 +1026,6 @@ $mytiles[$pluginname]['column1'] = <<<EOT
             cpuEl.style.color = res.cpuTemp >= 80 ? '#f85149' : '#f0f6fc';
           }
 
-          if (isN1Model && !nightModeActive && !autoSwitchDisabled) {
-            autoSwitchDisabled = true;
-            $.post(API, { csrf_token: CSRF, action: 'set_switch', enabled: 'false', switch: '0' });
-          }
-
           let sataMax = null, nvmeMax = null;
           if (res.disks && Array.isArray(res.disks.DiskList)) {
             res.disks.DiskList.forEach(function(d) {
@@ -1061,7 +1055,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
                 if (led) led.className = 'ls-bay-led' + (st === 'warning' ? ' warn' : st === 'alert' ? ' alert' : '');
                 if (lastHwState[idx] !== st) {
                   lastHwState[idx] = st;
-                  if (st !== 'normal' && !autoSwitchDisabled) {
+                  if (!isN1Model && st !== 'normal' && !autoSwitchDisabled) {
                     autoSwitchDisabled = true;
                     $.post(API, { csrf_token: CSRF, action: 'set_switch', enabled: 'false', switch: '0' });
                   }
