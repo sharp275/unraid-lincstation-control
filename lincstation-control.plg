@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "lincstation-control">
 <!ENTITY author    "sharp275">
-<!ENTITY version   "2026.12.06.2">
+<!ENTITY version   "2026.12.06.3">
 <!ENTITY launch    "Settings/LincStationControl">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/sharp275/unraid-lincstation-control/main">
 <!ENTITY pluginURL "&gitURL;/lincstation-control.plg">
@@ -11,6 +11,11 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="fa-lightbulb-o">
 
 <CHANGES>
+###2026.12.06.3
+- Fix LincStation N1 SATA bay mapping where /disk/state returns an empty SlotName ("") for /dev/sdb and /dev/sdc (HwPath /17/0 and /17/1) instead of hhd0 and hhd1.
+- Auto-detect LincStation model label (N1/N2) on the Dashboard chassis tile.
+- Add Night Mode (Dashboard toggle pill + configurable Settings schedule via cron) to turn off the front RGB strip and all system/drive LEDs during quiet hours and restore them automatically.
+
 ###2026.12.06.2
 - Sync computed Dashboard bay LED states directly to physical chassis LEDs via /led/opt and manage /led/switch auto-override during thermal warnings or manual overrides.
 - Raise thermal warning threshold from 55 °C to 65 °C to accommodate higher-operating NVMe and SATA SSDs.
@@ -31,9 +36,135 @@
 mkdir -p /usr/local/emhttp/plugins/lincstation-control
 mkdir -p /boot/config/plugins/lincstation-control
 
+cat << 'EOF' > /usr/local/emhttp/plugins/lincstation-control/nightmode.php
+<?php
+$cfgFile = '/boot/config/plugins/lincstation-control/nightmode.cfg';
+$cronFile = '/boot/config/plugins/lincstation-control/nightmode.cron';
+$baseUrl = 'http://127.0.0.1:50000';
+
+function loadNightConfig() {
+    global $cfgFile;
+    $defaults = [
+        'enabled'      => '0',
+        'start'        => '22:00',
+        'end'          => '07:00',
+        'active'       => '0',
+        'saved_mode'   => 'normal',
+        'saved_light'  => '128',
+        'saved_color0' => '#0088ff',
+        'saved_color1' => '#00ff88'
+    ];
+    if (file_exists($cfgFile)) {
+        $parsed = @parse_ini_file($cfgFile);
+        if (is_array($parsed)) {
+            return array_merge($defaults, $parsed);
+        }
+    }
+    return $defaults;
+}
+
+function saveNightConfig($cfg) {
+    global $cfgFile;
+    $lines = [];
+    foreach ($cfg as $k => $v) {
+        $lines[] = $k . '="' . str_replace('"', '', $v) . '"';
+    }
+    file_put_contents($cfgFile, implode("\n", $lines) . "\n");
+}
+
+function updateNightCron($cfg) {
+    global $cronFile;
+    if (($cfg['enabled'] ?? '0') !== '1') {
+        @unlink($cronFile);
+        exec('/usr/local/sbin/update_cron >/dev/null 2>&1');
+        return;
+    }
+    list($sh, $sm) = array_map('intval', explode(':', ($cfg['start'] ?? '22:00') . ':0'));
+    list($eh, $em) = array_map('intval', explode(':', ($cfg['end'] ?? '07:00') . ':0'));
+    $script = '/usr/local/emhttp/plugins/lincstation-control/nightmode.php';
+    $cron  = "# LincStation Control Night Mode schedule\n";
+    $cron .= sprintf("%d %d * * * php %s on >/dev/null 2>&1\n", $sm, $sh, $script);
+    $cron .= sprintf("%d %d * * * php %s off >/dev/null 2>&1\n", $em, $eh, $script);
+    file_put_contents($cronFile, $cron);
+    exec('/usr/local/sbin/update_cron >/dev/null 2>&1');
+}
+
+function daemonPost($url, $fields, $isMultipart = false) {
+    $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 1);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+    curl_setopt($ch, CURLOPT_POST, true);
+    if ($isMultipart) {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $fields);
+    } else {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($fields));
+        curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/x-www-form-urlencoded']);
+    }
+    $res = curl_exec($ch);
+    curl_close($ch);
+    return $res;
+}
+
+function setNightModeState($turnOn) {
+    global $baseUrl;
+    $cfg = loadNightConfig();
+    $targets = ['power', 'network', 'hhd0', 'hhd1', 'nvme0', 'nvme1', 'nvme2', 'nvme3'];
+
+    if ($turnOn) {
+        $ctx = stream_context_create(['http' => ['timeout' => 1.0, 'ignore_errors' => true]]);
+        $rgbRaw = @file_get_contents("$baseUrl/rgb/mode", false, $ctx);
+        if ($rgbRaw) {
+            $rgb = json_decode($rgbRaw, true);
+            if (is_array($rgb) && ($rgb['Mode'] ?? 'off') !== 'off') {
+                $cfg['saved_mode']   = $rgb['Mode'];
+                $cfg['saved_light']  = (string)($rgb['Light'] ?? '128');
+                $cfg['saved_color0'] = '#' . ltrim($rgb['Color0'] ?? '0088ff', '#');
+                $cfg['saved_color1'] = '#' . ltrim($rgb['Color1'] ?? '00ff88', '#');
+            }
+        }
+        daemonPost("$baseUrl/led/switch", ['switch' => '0'], false);
+        daemonPost("$baseUrl/rgb/mode", [
+            'mode'   => 'off',
+            'light'  => $cfg['saved_light'],
+            'color0' => $cfg['saved_color0'],
+            'color1' => $cfg['saved_color1']
+        ], true);
+        foreach ($targets as $t) {
+            daemonPost("$baseUrl/led/opt", ['targetLed' => $t, 'state' => 'off'], false);
+        }
+        $cfg['active'] = '1';
+        saveNightConfig($cfg);
+    } else {
+        daemonPost("$baseUrl/rgb/mode", [
+            'mode'   => $cfg['saved_mode'] ?: 'normal',
+            'light'  => $cfg['saved_light'] ?: '128',
+            'color0' => $cfg['saved_color0'] ?: '#0088ff',
+            'color1' => $cfg['saved_color1'] ?: '#00ff88'
+        ], true);
+        foreach ($targets as $t) {
+            daemonPost("$baseUrl/led/opt", ['targetLed' => $t, 'state' => 'normal'], false);
+        }
+        daemonPost("$baseUrl/led/switch", ['switch' => '1'], false);
+        $cfg['active'] = '0';
+        saveNightConfig($cfg);
+    }
+    return $cfg;
+}
+
+if (PHP_SAPI === 'cli' && isset($argv[1])) {
+    if ($argv[1] === 'on') {
+        setNightModeState(true);
+    } elseif ($argv[1] === 'off') {
+        setNightModeState(false);
+    }
+}
+EOF
+
 cat << 'EOF' > /usr/local/emhttp/plugins/lincstation-control/api.php
 <?php
 header('Content-Type: application/json');
+require_once '/usr/local/emhttp/plugins/lincstation-control/nightmode.php';
 
 $baseUrl = 'http://127.0.0.1:50000';
 $action = $_REQUEST['action'] ?? '';
@@ -128,6 +259,31 @@ switch ($action) {
         echo forwardRequest("$baseUrl/led/switch", 'POST', $fields, false);
         break;
 
+    case 'get_night_mode':
+        echo json_encode(loadNightConfig());
+        break;
+
+    case 'set_night_mode':
+        verifyCsrf();
+        $cfg = loadNightConfig();
+        if (isset($_POST['enabled'])) {
+            $cfg['enabled'] = ($_POST['enabled'] === '1' || $_POST['enabled'] === 'true') ? '1' : '0';
+        }
+        if (!empty($_POST['start']) && preg_match('/^\d{2}:\d{2}$/', $_POST['start'])) {
+            $cfg['start'] = $_POST['start'];
+        }
+        if (!empty($_POST['end']) && preg_match('/^\d{2}:\d{2}$/', $_POST['end'])) {
+            $cfg['end'] = $_POST['end'];
+        }
+        saveNightConfig($cfg);
+        updateNightCron($cfg);
+        if (isset($_POST['active'])) {
+            $turnOn = ($_POST['active'] === '1' || $_POST['active'] === 'true');
+            $cfg = setNightModeState($turnOn);
+        }
+        echo json_encode($cfg);
+        break;
+
     case 'disk_state':
         echo forwardRequest("$baseUrl/disk/state", 'GET');
         break;
@@ -157,12 +313,14 @@ switch ($action) {
         }
         $rgbRaw = fetchDaemonQuick("$baseUrl/rgb/mode");
         $diskRaw = fetchDaemonQuick("$baseUrl/disk/state");
+        $nightCfg = loadNightConfig();
         echo json_encode([
-            'running' => ($rgbRaw !== false || $diskRaw !== false),
-            'rgb'     => $rgbRaw ? json_decode($rgbRaw, true) : null,
-            'disks'   => $diskRaw ? json_decode($diskRaw, true) : null,
-            'temps'   => $temps,
-            'cpuTemp' => $cpuTemp
+            'running'   => ($rgbRaw !== false || $diskRaw !== false),
+            'rgb'       => $rgbRaw ? json_decode($rgbRaw, true) : null,
+            'disks'     => $diskRaw ? json_decode($diskRaw, true) : null,
+            'temps'     => $temps,
+            'cpuTemp'   => $cpuTemp,
+            'nightMode' => ($nightCfg['active'] ?? '0') === '1'
         ]);
         break;
 
@@ -188,7 +346,7 @@ $daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
 .ls-card { border: 1px solid rgba(128,128,128,0.25); border-radius: 6px; padding: 16px; background: rgba(128,128,128,0.04); }
 .ls-card h3 { margin-top: 0; border-bottom: 1px solid rgba(128,128,128,0.2); padding-bottom: 8px; }
 .ls-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 12px; }
-.ls-row label { font-weight: bold; min-width: 110px; }
+.ls-row label { font-weight: bold; min-width: 130px; }
 .ls-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
 .ls-table th, .ls-table td { padding: 8px; text-align: center; border-bottom: 1px solid rgba(128,128,128,0.18); }
 .ls-table td:first-child, .ls-table th:first-child { text-align: left; font-family: monospace; font-weight: bold; }
@@ -247,6 +405,26 @@ $daemonRunning = trim(shell_exec("pgrep -x led")) !== "";
       <input type="button" value="Apply RGB Settings" onclick="applyRgbSettings()">
       <span id="ls_rgb_msg" style="font-size:12px; opacity:0.8;"></span>
     </div>
+
+    <h3 style="margin-top: 24px;">Night Mode (LED Blackout)</h3>
+    <div class="ls-row">
+      <label for="ls_night_enabled">Enable Schedule</label>
+      <input type="checkbox" id="ls_night_enabled">
+    </div>
+    <div class="ls-row">
+      <label for="ls_night_start">Lights Off Time</label>
+      <input type="time" id="ls_night_start" value="22:00">
+    </div>
+    <div class="ls-row">
+      <label for="ls_night_end">Lights On Time</label>
+      <input type="time" id="ls_night_end" value="07:00">
+    </div>
+    <div style="margin-top: 16px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <input type="button" value="Save Schedule" onclick="saveNightSchedule()">
+      <input type="button" value="Activate Now" onclick="toggleNightNow(true)">
+      <input type="button" value="Restore Now" onclick="toggleNightNow(false)">
+      <span id="ls_night_msg" style="font-size:12px; opacity:0.8;"></span>
+    </div>
   </div>
 
   <div class="ls-card">
@@ -295,18 +473,51 @@ function renderLedTable() {
 
 async function loadRgbState() {
   try {
-    const res = await fetch(`${apiEndpoint}?action=get_rgb`);
+    const res = await fetch(`${apiEndpoint}?action=get_rgb`); if (!res.ok) return; const data = await res.json(); if (data.Mode) document.getElementById('ls_mode').value = data.Mode; if (data.Light) { document.getElementById('ls_light').value = data.Light; document.getElementById('ls_light_val').textContent = data.Light; } if (data.Color0) document.getElementById('ls_color0').value = '#' + data.Color0.replace(/^#/, ''); if (data.Color1) document.getElementById('ls_color1').value = '#' + data.Color1.replace(/^#/, ''); } catch (e) { console.error('Failed to load RGB state:', e); } }  async function loadNightState() { try { const res = await fetch(`${apiEndpoint}?action=get_night_mode`);
     if (!res.ok) return;
-    const data = await res.json();
-    if (data.Mode) document.getElementById('ls_mode').value = data.Mode;
-    if (data.Light) {
-      document.getElementById('ls_light').value = data.Light;
-      document.getElementById('ls_light_val').textContent = data.Light;
+    const cfg = await res.json();
+    document.getElementById('ls_night_enabled').checked = (cfg.enabled === '1');
+    if (cfg.start) document.getElementById('ls_night_start').value = cfg.start;
+    if (cfg.end) document.getElementById('ls_night_end').value = cfg.end;
+    if (cfg.active === '1') {
+      document.getElementById('ls_night_msg').textContent = 'Night Mode is currently ACTIVE.';
     }
-    if (data.Color0) document.getElementById('ls_color0').value = '#' + data.Color0.replace(/^#/, '');
-    if (data.Color1) document.getElementById('ls_color1').value = '#' + data.Color1.replace(/^#/, '');
   } catch (e) {
-    console.error('Failed to load RGB state:', e);
+    console.error('Failed to load Night Mode state:', e);
+  }
+}
+
+async function saveNightSchedule() {
+  const msg = document.getElementById('ls_night_msg');
+  msg.textContent = 'Saving schedule...';
+  const body = new URLSearchParams({
+    action: 'set_night_mode',
+    csrf_token: '<?=$var['csrf_token']?>',
+    enabled: document.getElementById('ls_night_enabled').checked ? '1' : '0',
+    start: document.getElementById('ls_night_start').value,
+    end: document.getElementById('ls_night_end').value
+  });
+  try {
+    const res = await fetch(apiEndpoint, { method: 'POST', body });
+    msg.textContent = res.ok ? 'Schedule saved.' : 'Failed saving schedule.';
+  } catch (e) {
+    msg.textContent = 'Request failed.';
+  }
+}
+
+async function toggleNightNow(turnOn) {
+  const msg = document.getElementById('ls_night_msg');
+  msg.textContent = turnOn ? 'Activating Night Mode...' : 'Restoring LEDs...';
+  const body = new URLSearchParams({
+    action: 'set_night_mode',
+    csrf_token: '<?=$var['csrf_token']?>',
+    active: turnOn ? '1' : '0'
+  });
+  try {
+    const res = await fetch(apiEndpoint, { method: 'POST', body });
+    msg.textContent = res.ok ? (turnOn ? 'Night Mode ACTIVE.' : 'LEDs restored.') : 'Action failed.';
+  } catch (e) {
+    msg.textContent = 'Request failed.';
   }
 }
 
@@ -332,7 +543,7 @@ async function applyRgbSettings() {
 
 async function setLedOpt(targetLed, state) {
   const msg = document.getElementById('ls_opt_msg');
-  msg.textContent = `Setting ${targetLed} -> ${state}...`;
+  msg.textContent = `Setting ${targetLed} ->${state}...`;
   const body = new URLSearchParams({
     action: 'led_opt',
     csrf_token: '<?=$var['csrf_token']?>',
@@ -342,7 +553,7 @@ async function setLedOpt(targetLed, state) {
 
   try {
     const res = await fetch(apiEndpoint, { method: 'POST', body });
-    msg.textContent = res.ok ? `Updated ${targetLed} to ${state}.` : `Failed updating ${targetLed}.`;
+    msg.textContent = res.ok ? `Updated ${targetLed} to${state}.` : `Failed updating ${targetLed}.`;
   } catch (e) {
     msg.textContent = 'Request failed.';
   }
@@ -350,6 +561,7 @@ async function setLedOpt(targetLed, state) {
 
 renderLedTable();
 loadRgbState();
+loadNightState();
 </script>
 EOF
 
@@ -361,6 +573,12 @@ Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'6.12.0-b
 <?php
 $pluginname = "lincstation-control";
 $csrf = $var['csrf_token'] ?? '';
+$prod = trim(@shell_exec("dmidecode -s system-product-name 2>/dev/null"));
+if (stripos($prod, 'N1') !== false || strcasecmp(gethostname(), 'N1') === 0) {
+    $modelLabel = 'LINCSTATION N1';
+} else {
+    $modelLabel = 'LINCSTATION N2';
+}
 $mytiles[$pluginname]['column1'] = <<<EOT
 <tbody id="tblLincStationDash" title="_(LincStation Control)_">
 <tr>
@@ -499,7 +717,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         align-items: center;
         gap: 5px;
       }
-      .ls-pill:hover {
+      .ls-pill:hover, .ls-pill.active {
         border-color: #58a6ff;
         color: #ffffff;
       }
@@ -581,7 +799,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         </div>
         <div class="ls-rgb-bar-row">
           <div class="ls-rgb-strip" id="ls-rgb-preview"></div>
-          <span class="ls-brand-tag">LINCSTATION N2</span>
+          <span class="ls-brand-tag">$modelLabel</span>
         </div>
       </div>
 
@@ -610,6 +828,9 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         <button type="button" class="ls-pill" onclick="lsSetAllBays('off')">
           <i class="fa fa-power-off"></i> LEDs Off
         </button>
+        <button type="button" class="ls-pill" id="ls-night-pill" onclick="lsToggleNightMode()">
+          <i class="fa fa-moon-o"></i> Night Mode
+        </button>
       </div>
 
       <div class="ls-rgb-drawer" id="ls-rgb-drawer">
@@ -635,6 +856,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       const manualOverride = [false, false, false, false, false, false];
       const lastHwState = [null, null, null, null, null, null];
       let autoSwitchDisabled = false;
+      let nightModeActive = false;
       const fallbackSlotToDev = {
         hhd0: 'sdb',
         hhd1: 'sdc',
@@ -643,6 +865,15 @@ $mytiles[$pluginname]['column1'] = <<<EOT
         nvme2: 'nvme2n1',
         nvme3: 'nvme3n1'
       };
+
+      function resolveSlotName(d) {
+        if (d.SlotName && d.SlotName !== '') return d.SlotName;
+        const dev = (d.DiskPath || '').replace(/^\/dev\//, '');
+        if (dev === 'sdb' || (d.HwPath && d.HwPath.endsWith('/17/0'))) return 'hhd0';
+        if (dev === 'sdc' || (d.HwPath && d.HwPath.endsWith('/17/1'))) return 'hhd1';
+        if (/^nvme\d+$/.test(dev)) return dev;
+        return '';
+      }
 
       function normalizeDiskPath(diskPath, slotName) {
         if (!diskPath) return fallbackSlotToDev[slotName] || null;
@@ -683,6 +914,7 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       window.lsSetAllBays = function(st) {
         const wantSwitch = (st === 'normal') ? '1' : '0';
         autoSwitchDisabled = (wantSwitch === '0');
+        if (st === 'normal') nightModeActive = false;
         $.post(API, { csrf_token: CSRF, action: 'set_switch', switch: wantSwitch });
         document.querySelectorAll('#ls-bay-grid .ls-bay-card').forEach(function(el, i) {
           manualOverride[i] = (st === 'off');
@@ -691,6 +923,22 @@ $mytiles[$pluginname]['column1'] = <<<EOT
           const led = document.getElementById('ls-led-' + i);
           led.className = 'ls-bay-led' + (st === 'off' ? ' off' : '');
           $.post(API, { csrf_token: CSRF, action: 'led_opt', targetLed: el.dataset.led, state: st });
+        });
+      };
+
+      window.lsToggleNightMode = function() {
+        const next = !nightModeActive;
+        nightModeActive = next;
+        const pill = document.getElementById('ls-night-pill');
+        if (pill) pill.classList.toggle('active', next);
+        $.post(API, { csrf_token: CSRF, action: 'set_night_mode', active: next ? '1' : '0' }, function() {
+          for (let i = 0; i < 6; i++) {
+            lastHwState[i] = next ? 'off' : 'normal';
+            manualOverride[i] = false;
+            const led = document.getElementById('ls-led-' + i);
+            if (led) led.className = 'ls-bay-led' + (next ? ' off' : '');
+          }
+          refreshTelemetry();
         });
       };
 
@@ -707,11 +955,19 @@ $mytiles[$pluginname]['column1'] = <<<EOT
       function refreshTelemetry() {
         $.getJSON(API, { action: 'telemetry' }, function(res) {
           if (!res) return;
+          nightModeActive = !!res.nightMode;
+          const pill = document.getElementById('ls-night-pill');
+          if (pill) pill.classList.toggle('active', nightModeActive);
+
           const statusEl = document.getElementById('ls-dash-status');
           if (statusEl) {
-            statusEl.innerHTML = res.running
-              ? '<span class="green-text">Running · ' + ((res.rgb && res.rgb.Mode) ? res.rgb.Mode : 'Ready') + '</span>'
-              : '<span class="red-text">Daemon Offline</span>';
+            if (!res.running) {
+              statusEl.innerHTML = '<span class="red-text">Daemon Offline</span>';
+            } else if (nightModeActive) {
+              statusEl.innerHTML = '<span class="orange-text">Running · Night Mode</span>';
+            } else {
+              statusEl.innerHTML = '<span class="green-text">Running · ' + ((res.rgb && res.rgb.Mode) ? res.rgb.Mode : 'Ready') + '</span>';
+            }
           }
           if (res.cpuTemp !== null && res.cpuTemp !== undefined) {
             const cpuEl = document.getElementById('ls-cpu-temp');
@@ -722,7 +978,8 @@ $mytiles[$pluginname]['column1'] = <<<EOT
           let sataMax = null, nvmeMax = null;
           if (res.disks && Array.isArray(res.disks.DiskList)) {
             res.disks.DiskList.forEach(function(d) {
-              const slot = d.SlotName;
+              const slot = resolveSlotName(d);
+              if (!slot) return;
               const card = document.querySelector('#ls-bay-grid .ls-bay-card[data-led="' + slot + '"]');
               if (!card) return;
               const idx = parseInt(card.dataset.bay, 10);
@@ -735,7 +992,10 @@ $mytiles[$pluginname]['column1'] = <<<EOT
                 if (slot.startsWith('hhd')) sataMax = sataMax === null ? t : Math.max(sataMax, t);
                 else nvmeMax = nvmeMax === null ? t : Math.max(nvmeMax, t);
               }
-              if (!manualOverride[idx]) {
+              if (nightModeActive) {
+                const led = document.getElementById('ls-led-' + idx);
+                if (led) led.className = 'ls-bay-led off';
+              } else if (!manualOverride[idx]) {
                 let st = 'normal';
                 if (d.Health === false) st = 'alert';
                 else if (typeof t === 'number' && t >= 65) st = 'warning';
@@ -793,7 +1053,8 @@ EOT;
 ?>
 EOF
 
-chmod 644 /usr/local/emhttp/plugins/lincstation-control/api.php /usr/local/emhttp/plugins/lincstation-control/LincStationControl.page /usr/local/emhttp/plugins/lincstation-control/LincStationDashboard.page
+chmod 644 /usr/local/emhttp/plugins/lincstation-control/nightmode.php /usr/local/emhttp/plugins/lincstation-control/api.php /usr/local/emhttp/plugins/lincstation-control/LincStationControl.page /usr/local/emhttp/plugins/lincstation-control/LincStationDashboard.page
+/usr/local/sbin/update_cron >/dev/null 2>&1
 ]]></INLINE>
 </FILE>
 
@@ -801,6 +1062,7 @@ chmod 644 /usr/local/emhttp/plugins/lincstation-control/api.php /usr/local/emhtt
 <INLINE><![CDATA[
 rm -rf /usr/local/emhttp/plugins/lincstation-control
 rm -rf /boot/config/plugins/lincstation-control
+/usr/local/sbin/update_cron >/dev/null 2>&1
 ]]></INLINE>
 </FILE>
 
